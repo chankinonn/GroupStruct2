@@ -8,7 +8,7 @@ mod_allometry_ui_combined <- function(id) {
     p("Each Group/OTU must be represented by more than two individuals (to calculate mean) and missing data are not allowed. This adjustment should also be performed separately on different sexes to account for possible sexual dimorphism."),
     p(strong("Note: Allometric correction should only be performed on morphometric data and not on meristic, categorical, or other non-morphometric data."), style = "color: red;"),
     p(strong("Multispecies:"), "Use this option if the OTUs in your dataset represent DIFFERENT SPECIES i.e., different geographic populations/localities have been pooled under a single OTU/species name (pooled populations). Traits are adjusted according to an OTU-specific standard size and OTU-specific regression slope. The caveat is that the OTU-specific regression slope is calculated from pooled populations, which assumes that variation among populations of the same species is homogenous and can be represented by a common regression slope. If there is substantial variation among populations of the same species, such that different populations have significantly different regression slopes, use the multipopulation option. The multispecies option is also useful when population sample size is small."),
-    p(strong("Multipopulation:"), "Use this option if the OTUs in your dataset represent different populations of ONE SPECIES. If you use this option, each uploaded dataset comprises ONE SPECIES. If more than one species are to be analyzed, do them separately. The multipopulation option is used when populations within a single species vary significantly, such that they have different slopes. Because each OTU represents a population, a separate slope is calculated for each population. However, a single grand mean for body size is calculated across all populations. CAVEAT: calculating accurate population-specific slopes require large sample sizes. Low population sample sizes will skew the slope and affect the correction. In this case, consider the multispecies option that pools populations to boost sample size."),
+    p(strong("Multipopulation:"), "Use this option if the OTUs in your dataset represent different populations of ONE SPECIES. If you use this option, each uploaded dataset comprises ONE SPECIES. If more than one species are to be analyzed, do them separately. The multipopulation option is used when populations within a single species vary significantly, such that they have different slopes. Because each OTU represents a population, a separate slope is calculated for each population. However, a single grand geometric mean for body size is calculated across all populations. CAVEAT: calculating accurate population-specific slopes require large sample sizes. Low population sample sizes will skew the slope and affect the correction. In this case, consider the multispecies option that pools populations to boost sample size."),
     
     uiOutput(ns("body_size_selector_ui")),
     p(strong("Important:"), "Make sure you select the variable that represents body size (e.g., snout-vent-length). It is crucial to select the correct variable because the allometric function scales morphometric traits to this body-size variable. Selecting a variable that is not representative of overall body size will cause severe errors"),
@@ -171,15 +171,28 @@ mod_allometry_server_combined <- function(id, raw_combined_data_r, specimen_ids_
           }
         }
       } else if (type == "population1") {
-        for (trait in trait_col_names) {
-          beta <- coef(lm(as.formula(paste0("log10(`", trait, "`) ~ log10(`", body_size_col_name, "`)")), data = data_subset))[2]
-          
-          for (otu in unique(data_subset[[group_col_name]])) {
-            idx <- which(data_subset[[group_col_name]] == otu)
-            z_mean <- mean(data_subset[[body_size_col_name]], na.rm = TRUE)
-            log_z_mean <- log10(z_mean)
-            adjusted_vals <- log10(data_subset[[trait]][idx]) - beta * (log10(data_subset[[body_size_col_name]][idx]) - log_z_mean)
-            adjusted_df_output[idx, trait] <- adjusted_vals
+        # Match the morphometric module: population-specific slopes and
+        # a common grand geometric-mean reference body size.
+        selected <- data_subset[, c(body_size_col_name, trait_col_names), drop = FALSE]
+        if (any(!is.finite(as.matrix(selected))) || any(as.matrix(selected) <= 0) ||
+            anyNA(data_subset[[group_col_name]])) {
+          stop("Multipopulation correction requires complete, finite, positive measurements and OTU labels.")
+        }
+        log_z_mean <- mean(log10(data_subset[[body_size_col_name]]))
+        for (otu in unique(data_subset[[group_col_name]])) {
+          idx <- which(data_subset[[group_col_name]] == otu)
+          log_y_subset <- log10(data_subset[[body_size_col_name]][idx])
+          for (trait in trait_col_names) {
+            log_x_subset <- log10(data_subset[[trait]][idx])
+            if (length(log_y_subset) > 1 && sd(log_y_subset) > 0 &&
+                length(unique(log_x_subset)) > 1) {
+              beta <- as.numeric(coef(lm(log_x_subset ~ log_y_subset))[2])
+            } else {
+              beta <- 0
+              warning(paste("Cannot calculate slope for trait", trait, "in group", otu,
+                            ". Assuming beta = 0 for adjustment."))
+            }
+            adjusted_df_output[idx, trait] <- log_x_subset - beta * (log_y_subset - log_z_mean)
           }
         }
       }

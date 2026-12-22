@@ -677,6 +677,32 @@ mod_visual_ui_combined <- function(id) {
                                               )
                                      ),
                                      
+                                     tabPanel("Threshold Sensitivity",
+                                              fluidRow(
+                                                column(9,
+                                                       p("Run the Threshold Sensitivity Test in MFA Delimitation first. Consistency plots summarize successful unique MFA dimensionalities. Within-OTU consistency measures cohesion, not exclusivity."),
+                                                       plotOutput(ns("plot_mfa_sensitivity"))),
+                                                column(3,
+                                                       style = "height: calc(100vh - 120px); overflow-y: auto; padding-right: 15px;",
+                                                       br(),
+                                                       numericInput(ns("plot_mfa_sensitivity_height"), "Plot Height (px)", value = 650, min = 200, step = 50, width = "150px"),
+                                                       numericInput(ns("plot_mfa_sensitivity_width"), "Plot Width (px)", value = 700, min = 200, step = 50, width = "150px"),
+                                                       hr(),
+                                                       selectInput(ns("sensitivity_kind"), "Plot type:", choices = c("Within-OTU consistency" = "within", "Clustering concordance (ARI)" = "ari", "Specimen membership consistency" = "consistency")),
+                                                       conditionalPanel(condition = sprintf("input['%s'] == 'within'", ns("sensitivity_kind")),
+                                                         selectInput(ns("sensitivity_sort"), "Sort by:", choices = c("Descending consistency" = "descending", "Ascending consistency" = "ascending", "OTU name" = "name")),
+                                                         checkboxInput(ns("sensitivity_show_n"), "Show sample sizes", TRUE)),
+                                                       colourInput(ns("sensitivity_high"), "Bar / high value color:", value = "#2166AC", showColour = "background"),
+                                                       conditionalPanel(condition = sprintf("input['%s'] == 'ari'", ns("sensitivity_kind")),
+                                                         colourInput(ns("sensitivity_low"), "Negative ARI color:", value = "#B35806", showColour = "background")),
+                                                       conditionalPanel(condition = sprintf("input['%s'] != 'consistency'", ns("sensitivity_kind")),
+                                                         checkboxInput(ns("sensitivity_values"), "Show values", TRUE),
+                                                         sliderInput(ns("sensitivity_text_size"), "Value label size:", min = 1, max = 8, value = 3.5, step = 0.5)),
+                                                       hr(),
+                                                       downloadButton(ns("download_mfa_sensitivity_pdf"), "Download PDF"), br(),
+                                                       downloadButton(ns("download_mfa_sensitivity_jpeg"), "Download JPEG"), hr())
+                                              )
+                                     ),
                                      tabPanel("Topology-aware Hypothesis Testing",
                                               fluidRow(
                                                 column(9,
@@ -845,6 +871,7 @@ mod_visual_server_combined <- function(id, dataset_r,
                                        mfa_bedda_unsup_results_r  = reactive(NULL),
                                        mfa_bedda_boruta_results_r = reactive(NULL),
                                        mfa_bedda_sup_models_r     = reactive(NULL),
+                                       mfa_sensitivity_detail_r   = reactive(NULL),
                                        mfa_hyp_data_r             = reactive(NULL)
 ) {
   
@@ -3706,6 +3733,66 @@ mod_visual_server_combined <- function(id, dataset_r,
     output$download_mfa_post_pdf  <- create_download_handler(plot_mfa_post_obj, "mfa_cluster_otu_correspondence", "pdf",  "plot_mfa_post_height", "plot_mfa_post_width")
     output$download_mfa_post_jpeg <- create_download_handler(plot_mfa_post_obj, "mfa_cluster_otu_correspondence", "jpeg", "plot_mfa_post_height", "plot_mfa_post_width")
     
+    plot_mfa_sensitivity_obj <- reactive({
+      d <- mfa_sensitivity_detail_r()
+      validate(need(!is.null(d), "Run the Threshold Sensitivity Test in MFA Delimitation first."))
+      validate(need(d$n >= 2, "At least two successful unique dimensionalities are required."))
+      req(common_plot_inputs_ready(), input$sensitivity_kind)
+      kind <- input$sensitivity_kind
+      high <- input$sensitivity_high %||% "#2166AC"
+      size <- input$sensitivity_text_size %||% 3.5
+      if (kind == "within") {
+        return(mfa_within_consistency_plot(d$within, input$sensitivity_sort %||% "descending",
+                  isTRUE(input$sensitivity_show_n), isTRUE(input$sensitivity_values), high, size,
+                  dimensionalities = rownames(d$ari)) +
+                 get_custom_theme() + ggplot2::theme(panel.grid.major.y = ggplot2::element_blank(),
+                   plot.title = ggplot2::element_blank(),
+                   plot.subtitle = ggplot2::element_blank(),
+                   plot.caption = ggplot2::element_blank()))
+      }
+      m <- d[[kind]]
+      df <- as.data.frame(as.table(m), stringsAsFactors = FALSE)
+      names(df) <- c("Row", "Column", "Value")
+      df$Row <- factor(df$Row, levels = rev(rownames(m)))
+      df$Column <- factor(df$Column, levels = colnames(m))
+      p <- ggplot2::ggplot(df, ggplot2::aes(Column, Row, fill = Value)) +
+        ggplot2::geom_tile() + ggplot2::coord_fixed() + get_custom_theme() +
+        ggplot2::theme(panel.grid = ggplot2::element_blank())
+      if (kind == "ari") {
+        p <- p + ggplot2::scale_fill_gradient2(low = input$sensitivity_low %||% "#B35806",
+          mid = "white", high = high, midpoint = 0, limits = c(-1, 1), name = "ARI") +
+          ggplot2::scale_x_discrete(breaks = colnames(m),
+                                    labels = unname(d$ari_labels[colnames(m)])) +
+          ggplot2::scale_y_discrete(breaks = rev(rownames(m)),
+                                    labels = unname(d$ari_labels[rev(rownames(m))])) +
+          ggplot2::labs(x = "Variance threshold (retained dimensions)",
+                        y = "Variance threshold (retained dimensions)") +
+          ggplot2::theme(axis.text.x = ggplot2::element_text(angle = 45, hjust = 1, vjust = 1),
+                         axis.text.y = ggplot2::element_text(),
+                         axis.title.x = ggplot2::element_text(),
+                         axis.title.y = ggplot2::element_text())
+      } else {
+        cuts <- which(head(d$otu, -1) != tail(d$otu, -1)) + 0.5
+        p <- p + ggplot2::scale_fill_gradient(low = "white", high = high, limits = c(0, 1), name = "Consistency") +
+          ggplot2::geom_vline(xintercept = cuts, linewidth = 0.25) +
+          ggplot2::geom_hline(yintercept = nrow(m) + 1 - cuts, linewidth = 0.25) +
+          ggplot2::labs(x = NULL, y = NULL, title = NULL, subtitle = NULL, caption = NULL) +
+          ggplot2::theme(plot.title = ggplot2::element_blank(),
+                         plot.subtitle = ggplot2::element_blank(),
+                         plot.caption = ggplot2::element_blank())
+      }
+      if (isTRUE(input$sensitivity_values) && kind == "ari")
+        p <- p + ggplot2::geom_text(ggplot2::aes(label = sprintf("%.2f", Value)), size = size)
+      p
+    })
+    output$plot_mfa_sensitivity <- renderPlot({
+      print(plot_mfa_sensitivity_obj())
+    }, height = function() input$plot_mfa_sensitivity_height %||% 650,
+       width = function() input$plot_mfa_sensitivity_width %||% 700,
+       execOnResize = TRUE)
+    output$download_mfa_sensitivity_pdf <- create_download_handler(plot_mfa_sensitivity_obj, "mfa_threshold_sensitivity", "pdf", "plot_mfa_sensitivity_height", "plot_mfa_sensitivity_width")
+    output$download_mfa_sensitivity_jpeg <- create_download_handler(plot_mfa_sensitivity_obj, "mfa_threshold_sensitivity", "jpeg", "plot_mfa_sensitivity_height", "plot_mfa_sensitivity_width")
+
     output$download_mfa_post_csv <- downloadHandler(
       filename = function() paste0("mfa_cluster_otu_correspondence_", Sys.Date(), ".csv"),
       content  = function(file) {

@@ -83,6 +83,7 @@ mod_mfa_ui <- function(id) {
                                          " i.e. whether groups occupy different locations. This is distinct from the pairwise dispersion",
                                          " comparisons below, which test whether groups differ in their", strong("spread"),
                                          " around those centroids.")),
+                                    p("Pairwise PERMANOVA p-values are adjusted using the Bonferroni correction."),
                                     DTOutput(ns("permanova_pairwise_results_mfa"))
                            ),
                            tabPanel("BetaDisper",
@@ -168,10 +169,11 @@ mod_mfa_ui <- function(id) {
   )
 }
 
-mod_mfa_server <- function(id, raw_combined_data_r, allometry_adjusted_data_r) {
+mod_mfa_server <- function(id, raw_combined_data_r, allometry_adjusted_data_r, specimen_ids_r = NULL) {
   moduleServer(id, function(input, output, session) {
     ns <- session$ns
     
+    mfa_specimen_ids_r <- reactiveVal(NULL)
     mfa_results_r <- reactiveVal(NULL) 
     mfa_data_for_analysis_r <- reactiveVal(NULL)
     mfa_status_message_r <- reactiveVal("Make sure at least 2 groups are created.")
@@ -321,6 +323,7 @@ mod_mfa_server <- function(id, raw_combined_data_r, allometry_adjusted_data_r) {
       # Reset status message
       mfa_status_message_r("Performing MFA...")
       mfa_results_r(NULL) # Clear previous results
+      mfa_specimen_ids_r(NULL)
       permanova_main_mfa_results_r(NULL) # Clear PERMANOVA results
       permanova_pairwise_mfa_results_r(NULL) # Clear PERMANOVA results
       
@@ -497,8 +500,12 @@ mod_mfa_server <- function(id, raw_combined_data_r, allometry_adjusted_data_r) {
         return(NULL)
       })
       
-      mfa_results_r(mfa_res)
-      mfa_data_for_analysis_r(data_for_mfa) 
+      ids <- if (!is.null(specimen_ids_r)) specimen_ids_r() else NULL
+      if (is.null(ids) || length(ids) != nrow(data_for_mfa))
+        ids <- as.character(seq_len(nrow(data_for_mfa)))
+      mfa_specimen_ids_r(as.character(ids))
+      mfa_data_for_analysis_r(data_for_mfa)
+      mfa_results_r(mfa_res) 
       
       if (!is.null(mfa_res)) {
         mfa_status_message_r("MFA performed successfully! See results below.")
@@ -742,11 +749,16 @@ mod_mfa_server <- function(id, raw_combined_data_r, allometry_adjusted_data_r) {
             Comparison = paste(pair[1], pair[2], sep = "-"),
             R2         = round(pairwise_mod$R2[1], 4),
             F.value    = round(pairwise_mod$F[1], 4),
-            p.value    = round(pairwise_mod$`Pr(>F)`[1], 4)
+            p.value    = pairwise_mod$`Pr(>F)`[1]
           )
         })
         pairwise_results_list <- Filter(Negate(is.null), pairwise_results_list)
-        if (length(pairwise_results_list) > 0) do.call(rbind, pairwise_results_list) else NULL
+        if (length(pairwise_results_list) > 0) {
+          res <- do.call(rbind, pairwise_results_list)
+          res$p.adjusted <- stats::p.adjust(res$p.value, method = "bonferroni",
+                                           n = length(combinations))
+          res
+        } else NULL
       }, error = function(e) {
         showNotification(paste("Error running pairwise PERMANOVA:", e$message), type = "error")
         return(NULL)
@@ -815,7 +827,8 @@ mod_mfa_server <- function(id, raw_combined_data_r, allometry_adjusted_data_r) {
     
     output$permanova_pairwise_results_mfa <- renderDT({
       req(permanova_pairwise_mfa_results_r())
-      datatable(permanova_pairwise_mfa_results_r(), options = list(pageLength = 10, scrollX = TRUE))
+      datatable(permanova_pairwise_mfa_results_r(), options = list(pageLength = 10, scrollX = TRUE)) %>%
+        DT::formatRound(columns = c("p.value", "p.adjusted"), digits = 4)
     })
     
     output$download_permanova_main_mfa <- downloadHandler(
@@ -887,7 +900,7 @@ mod_mfa_server <- function(id, raw_combined_data_r, allometry_adjusted_data_r) {
       if (is.null(perm_df) || is.null(bd_res)) return(NULL)
       
       sig_stars <- function(p) dplyr::case_when(
-        p < 0.001 ~ "***", p < 0.01 ~ "**", p < 0.05 ~ "*", TRUE ~ "ns"
+        is.na(p) ~ NA_character_, p < 0.001 ~ "***", p < 0.01 ~ "**", p < 0.05 ~ "*", TRUE ~ "ns"
       )
       norm_key <- function(s) paste(sort(strsplit(s, "-", fixed = TRUE)[[1]]), collapse = "-")
       
@@ -900,26 +913,26 @@ mod_mfa_server <- function(id, raw_combined_data_r, allometry_adjusted_data_r) {
         merged <- dplyr::inner_join(perm_df, tukey_df, by = "key", suffix = c("", "_bd"))
         if (nrow(merged) == 0) return(NULL)
         merged %>%
-          dplyr::mutate(PERMANOVA_sig = sig_stars(p.value), BD_sig = sig_stars(BD_p_adj)) %>%
-          dplyr::select(Comparison, F.value, R2, p.value, PERMANOVA_sig,
+          dplyr::mutate(PERMANOVA_sig = sig_stars(p.adjusted), BD_sig = sig_stars(BD_p_adj)) %>%
+          dplyr::select(Comparison, F.value, R2, p.value, p.adjusted, PERMANOVA_sig,
                         BD_p_adj, BD_sig) %>%
-          dplyr::rename(`F` = F.value, `PERMANOVA p` = p.value, `PERMANOVA sig.` = PERMANOVA_sig,
+          dplyr::rename(`F` = F.value, `PERMANOVA p` = p.value, `PERMANOVA p.adj` = p.adjusted, `PERMANOVA sig.` = PERMANOVA_sig,
                         `Betadisper p (adj.)` = BD_p_adj, `Betadisper sig.` = BD_sig) %>%
           dplyr::arrange(dplyr::desc(R2)) %>%
-          dplyr::mutate(dplyr::across(where(is.numeric), ~ round(.x, 4)))
+          dplyr::mutate(dplyr::across(c(`F`, R2), ~ round(.x, 4)))
       } else {
         gd <- bd_res$betadisper$group.distances
         bd_diff <- as.numeric(gd[2] - gd[1])
         bd_p    <- bd_res$permutest$tab$`Pr(>F)`[1]
         perm_df %>%
-          dplyr::mutate(PERMANOVA_sig = sig_stars(p.value),
+          dplyr::mutate(PERMANOVA_sig = sig_stars(p.adjusted),
                         BD_diff = bd_diff, BD_lower = NA_real_, BD_upper = NA_real_,
                         BD_p_adj = bd_p, BD_sig = sig_stars(bd_p)) %>%
-          dplyr::select(Comparison, F.value, R2, p.value, PERMANOVA_sig,
+          dplyr::select(Comparison, F.value, R2, p.value, p.adjusted, PERMANOVA_sig,
                         BD_p_adj, BD_sig) %>%
-          dplyr::rename(`F` = F.value, `PERMANOVA p` = p.value, `PERMANOVA sig.` = PERMANOVA_sig,
+          dplyr::rename(`F` = F.value, `PERMANOVA p` = p.value, `PERMANOVA p.adj` = p.adjusted, `PERMANOVA sig.` = PERMANOVA_sig,
                         `Betadisper p (adj.)` = BD_p_adj, `Betadisper sig.` = BD_sig) %>%
-          dplyr::mutate(dplyr::across(where(is.numeric), ~ round(.x, 4)))
+          dplyr::mutate(dplyr::across(c(`F`, R2), ~ round(.x, 4)))
       }
     })
     
@@ -931,7 +944,8 @@ mod_mfa_server <- function(id, raw_combined_data_r, allometry_adjusted_data_r) {
           options = list(dom = 't', paging = FALSE, searching = FALSE)
         ))
       }
-      datatable(df, rownames = FALSE, options = list(dom = 'tip', pageLength = 25, scrollX = TRUE))
+      datatable(df, rownames = FALSE, options = list(dom = 'tip', pageLength = 25, scrollX = TRUE)) %>%
+        DT::formatRound(columns = c("PERMANOVA p", "PERMANOVA p.adj", "Betadisper p (adj.)"), digits = 4)
     })
     
     output$download_all_permanova_mfa <- downloadHandler(
@@ -1002,6 +1016,7 @@ mod_mfa_server <- function(id, raw_combined_data_r, allometry_adjusted_data_r) {
     
     return(list(
       mfa_results_r             = mfa_results_r,
+      mfa_specimen_ids_r        = mfa_specimen_ids_r,
       trait_group_df_r          = trait_group_df_r,
       mfa_hypothesis_data_r     = mfa_hypothesis_data,
       mfa_data_for_analysis_r   = mfa_data_for_analysis_r

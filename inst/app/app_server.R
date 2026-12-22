@@ -182,6 +182,11 @@ app_server <- function(input, output, session) {
     mfa_delim_module_output()$mfa_bedda_sup_models_r()
   })
   
+  mfa_sensitivity_for_plot_r <- reactive({
+    obj <- mfa_delim_module_output()
+    if (is.null(obj)) return(NULL)
+    obj$mfa_sensitivity_detail_r()
+  })
   mfa_hyp_data_for_plot_r <- reactive({
     req(mfa_delim_module_output())
     mfa_delim_module_output()$mfa_hypothesis_data_r()
@@ -473,7 +478,8 @@ app_server <- function(input, output, session) {
     
     if (is.null(mfa_combined_module_output())) {
       mfa_combined_module_output(
-        mod_mfa_server("mfa_ui_1_combined", combined_data_list_r, allometry_combined_output()$data)
+        mod_mfa_server("mfa_ui_1_combined", combined_data_list_r, allometry_combined_output()$data,
+                       specimen_ids_r = combined_visual_specimen_ids_r)
       )
     }
     
@@ -484,7 +490,8 @@ app_server <- function(input, output, session) {
           "mfa_delim_ui_1_combined",
           mfa_results_r           = reactive(mfa_combined_module_output()$mfa_results_r()),
           mfa_data_for_analysis_r = reactive(mfa_combined_module_output()$mfa_data_for_analysis_r()),
-          group_col_name_r        = combined_group_col_name_r
+          group_col_name_r        = combined_group_col_name_r,
+          specimen_ids_r = reactive(mfa_combined_module_output()$mfa_specimen_ids_r())
         )
       )
     }
@@ -513,6 +520,7 @@ app_server <- function(input, output, session) {
       mfa_bedda_unsup_results_r  = mfa_bedda_unsup_for_plot_r,
       mfa_bedda_boruta_results_r = mfa_bedda_boruta_for_plot_r,
       mfa_bedda_sup_models_r     = mfa_bedda_sup_models_for_plot_r,
+      mfa_sensitivity_detail_r   = mfa_sensitivity_for_plot_r,
       mfa_hyp_data_r             = mfa_hyp_data_for_plot_r
     )
     

@@ -44,7 +44,7 @@ mod_mfa_delim_ui <- function(id) {
     h4("MFA Dimension Selection"),
     p("All three analyses below use MFA factor scores restricted to the most informative dimensions.",
       strong("Run the threshold sensitivity test first"), "to see how the number of clusters",
-      "changes across thresholds, then select a threshold for the full analysis."),
+      "and membership change across thresholds before inspecting individual solutions."),
     
     hr(),
     
@@ -77,7 +77,7 @@ mod_mfa_delim_ui <- function(id) {
                ## ---- Step 1: Sensitivity ----
                h4("\u276f Step 1: Threshold Sensitivity Test"),
                p("Tests GMM clustering across all variance thresholds (70\u2013100% in 5% steps).",
-                 "Use this to decide which threshold to use in Step 2."),
+                 "Compare cluster number and membership across thresholds; no single threshold is designated optimal."),
                actionButton(ns("run_mfa_sensitivity"),
                             "Run Sensitivity Test",
                             icon = icon("search"),
@@ -88,7 +88,7 @@ mod_mfa_delim_ui <- function(id) {
                
                ## ---- Step 2: Full analysis ----
                h4("\u276f Step 2: Full Analysis at Selected Threshold"),
-               p("Select a threshold informed by Step 1, then run the full analysis."),
+               p("Select a threshold to inspect its clustering solution in detail."),
                sliderInput(ns("mfa_bedda_variance_threshold"),
                            "Cumulative Variance Threshold (%):",
                            min = 70, max = 100, value = 90, step = 5),
@@ -422,7 +422,7 @@ mod_mfa_delim_ui <- function(id) {
 }
 
 
-mod_mfa_delim_server <- function(id, mfa_results_r, mfa_data_for_analysis_r, group_col_name_r) {
+mod_mfa_delim_server <- function(id, mfa_results_r, mfa_data_for_analysis_r, group_col_name_r, specimen_ids_r = NULL) {
   moduleServer(id, function(input, output, session) {
     ns <- session$ns
     
@@ -476,18 +476,25 @@ mod_mfa_delim_server <- function(id, mfa_results_r, mfa_data_for_analysis_r, gro
     
     ## ---- Sensitivity test ----
     mfa_sensitivity_results <- reactiveVal(NULL)
+    mfa_sensitivity_detail <- reactiveVal(NULL)
+    observeEvent(mfa_results_r(), {
+      mfa_sensitivity_results(NULL)
+      mfa_sensitivity_detail(NULL)
+    }, ignoreNULL = FALSE, ignoreInit = TRUE)
     
     # Shared static info box used by both sensitivity tests
     stability_info_box <- tags$div(
-      style = "background-color: #f8f9fa; border-left: 4px solid #6c757d; padding: 10px; margin-top: 10px; border-radius: 3px; font-size: 0.88em;",
+      style = "background-color: #e8f4fc; border-left: 6px solid #337ab7; padding: 16px; margin: 15px 0; border-radius: 4px; font-size: 1em;",
+      tags$h4(style = "margin: 0 0 10px 0; color: #174c80; font-weight: bold;",
+              icon("info-circle"), " Interpreting threshold sensitivity"),
+      tags$p(tags$strong("The objective is not to identify an optimal variance threshold or a single preferred solution."),
+             "Different dimensionalities may reveal different aspects of multivariate group structure."),
       tags$p(style = "margin: 0;",
-             tags$strong("About threshold stability:"),
-             " Results may vary across variance thresholds. A consistent result across thresholds",
-             " suggests a more robust signal, but consistency alone does not confirm the result is correct.",
-             " A result that stabilises at a particular threshold range should be interpreted alongside",
-             " taxonomic, geographic, and genetic evidence before drawing conclusions.")
+             "Persistent patterns and changes across dimensionalities are both informative.",
+             "Changes may reflect additional components of variation or sensitivity of model estimation.",
+             "Neither consistency nor inconsistency establishes taxonomic validity.")
     )
-    
+
     observeEvent(input$run_mfa_sensitivity, {
       req(mfa_results_r(), mfa_results_r()$ind$coord)
       
@@ -502,46 +509,159 @@ mod_mfa_delim_server <- function(id, mfa_results_r, mfa_data_for_analysis_r, gro
       cumvar          <- cumsum(mfa_res_full$eig[, 2])
       thresholds      <- seq(70, 100, by = 5)
       max_g           <- as.integer(input$mfa_bedda_max_clusters)
-      if (is.na(max_g) || max_g < 1) {
+      if (length(max_g) != 1L || is.na(max_g) || max_g < 1) {
         showNotification("Please enter a value for Maximum clusters before running.", type = "warning")
         return(NULL)
       }
       
-      rows <- lapply(thresholds, function(thr) {
-        n_dims <- which(cumvar >= thr)[1]
-        if (is.na(n_dims)) n_dims <- ncol(mfa_scores_full)
-        n_dims <- max(2L, min(ncol(mfa_scores_full), n_dims))
-        scores_thr <- as.matrix(mfa_scores_full[, seq_len(n_dims), drop = FALSE])
-        mod <- tryCatch(
-          mclust::Mclust(scores_thr, G = 1:max_g, verbose = FALSE),
-          error = function(e) NULL
-        )
-        data.frame(
-          `Threshold (%)` = thr,
-          `MFA dimensions` = n_dims,
-          `Number of clusters` = if (is.null(mod)) NA_integer_ else as.integer(mod$G),
-          `Best model`         = if (is.null(mod)) NA_character_ else mod$modelName,
-          check.names = FALSE, stringsAsFactors = FALSE
-        )
+      mfa_sensitivity_results(NULL)
+      mfa_sensitivity_detail(NULL)
+      data_used <- mfa_data_for_analysis_r()
+      req(data_used, nrow(data_used) == nrow(mfa_scores_full))
+      otu <- as.character(data_used[[1]])
+      ids <- if (!is.null(specimen_ids_r)) specimen_ids_r() else NULL
+      if (is.null(ids) || length(ids) != length(otu)) ids <- as.character(seq_along(otu))
+      labels <- make.unique(paste(otu, ids, sep = " | "))
+      dims <- vapply(thresholds, function(thr) {
+        d <- which(cumvar >= thr - 1e-8)[1]
+        if (is.na(d)) d <- ncol(mfa_scores_full)
+        as.integer(min(ncol(mfa_scores_full), max(2L, d)))
+      }, integer(1))
+      unique_dims <- unique(dims)
+      fits <- setNames(lapply(unique_dims, function(d) {
+        tryCatch(mclust::Mclust(as.matrix(mfa_scores_full[, seq_len(d), drop = FALSE]),
+                                G = seq_len(max_g), verbose = FALSE),
+                 error = function(e) NULL)
+      }), unique_dims)
+      valid <- vapply(fits, function(m) !is.null(m) &&
+                        length(m$classification) == length(otu) &&
+                        !anyNA(m$classification), logical(1))
+      rows <- lapply(seq_along(thresholds), function(i) {
+        key <- as.character(dims[i]); mod <- fits[[key]]
+        data.frame(`Threshold (%)` = thresholds[i], `MFA dimensions` = dims[i],
+                   `Actual variance (%)` = round(cumvar[dims[i]], 2),
+                   `Number of clusters` = if (valid[[key]]) mod$G else NA_integer_,
+                   `Best model` = if (valid[[key]]) mod$modelName else NA_character_,
+                   check.names = FALSE)
       })
-      
-      result_df <- dplyr::bind_rows(rows)
-      mfa_sensitivity_results(result_df)
+      mfa_sensitivity_results(dplyr::bind_rows(rows))
+      if (!any(valid)) return()
+      z <- lapply(fits[valid], function(m) m$classification)
+      k <- length(z)
+      ari <- matrix(1, k, k, dimnames = list(names(z), names(z)))
+      consistency <- matrix(0, length(otu), length(otu), dimnames = list(labels, labels))
+      for (i in seq_len(k)) {
+        consistency <- consistency + outer(z[[i]], z[[i]], "==")
+        for (j in seq_len(k)) {
+          if (i != j) ari[i,j] <- mclust::adjustedRandIndex(z[[i]], z[[j]])
+        }
+      }
+      ord <- order(otu, ids)
+      consistency <- consistency[ord, ord, drop = FALSE] / k
+      otu_sorted <- otu[ord]
+      within <- do.call(rbind, lapply(unique(otu_sorted), function(g) {
+        idx <- which(otu_sorted == g)
+        block <- consistency[idx, idx, drop = FALSE]
+        data.frame(OTU = g, N = length(idx),
+                   Consistency = if (length(idx) > 1L && k > 1L)
+                     mean(block[upper.tri(block)]) else NA_real_)
+      }))
+      # Display requested thresholds without duplicating identical dimensionalities.
+      ari_labels <- setNames(vapply(names(z), function(key) {
+        thr <- thresholds[dims == as.integer(key)]
+        label <- if (length(thr) == 1L) paste0(thr, "%") else
+          paste0(min(thr), "-", max(thr), "%")
+        paste0(label, " (", key, ")")
+      }, character(1)), names(z))
+      mfa_sensitivity_detail(list(ari = ari, ari_labels = ari_labels, consistency = consistency,
+                                  otu = otu_sorted, within = within,
+                                  n = k, failed = sum(!valid)))
     })
     
     output$mfa_sensitivity_results_ui <- renderUI({
       df <- mfa_sensitivity_results()
       if (is.null(df)) return(NULL)
-      tagList(
-        tableOutput(ns("mfa_sensitivity_table")),
-        stability_info_box
-      )
+      detail <- mfa_sensitivity_detail()
+      tagList(tableOutput(ns("mfa_sensitivity_table")), stability_info_box,
+              if (is.null(detail)) p("No successful clustering solutions.") else tagList(
+                p(sprintf("%d unique successful dimensionalities; %d failed. Duplicate dimensionalities counted once.", detail$n, detail$failed)),
+                 p(strong("Successful MFA dimensionalities: "), paste(rownames(detail$ari), collapse = ", ")),
+                if (detail$n < 2) p("Only one solution: consistency across dimensionalities cannot be assessed.") else tagList(
+                   p("For additional visualizations, plot customization, and publication-quality figures, go to ",
+                     strong("Visualization > MFA Delimitation > Threshold Sensitivity"), "."),
+                   tabsetPanel(
+                   tabPanel("Within-OTU consistency", plotOutput(ns("sensitivity_within_plot"), height = "450px"),
+                            downloadButton(ns("sensitivity_within_csv"), "Download CSV"),
+                            p("Mean pairwise co-assignment within each OTU across successful unique MFA dimensionalities, excluding self-comparisons. High consistency does not imply separation from other OTUs. Singletons are not estimable.")),
+                   tabPanel("Clustering concordance (ARI)", plotOutput(ns("sensitivity_ari_plot"), height = "550px"),
+                           downloadButton(ns("sensitivity_ari_csv"), "Download CSV"), downloadButton(ns("sensitivity_ari_pdf"), "Download PDF")),
+                  tabPanel("Specimen membership consistency", plotOutput(ns("sensitivity_consistency_plot"), height = "650px"),
+                           downloadButton(ns("sensitivity_consistency_csv"), "Download CSV"), downloadButton(ns("sensitivity_consistency_pdf"), "Download PDF"),
+                           p("Rows and columns are specimens ordered by OTU. Values are frequencies across successful unique dimensionalities, not probabilities of species membership."))))))
     })
-    
     output$mfa_sensitivity_table <- renderTable({
-      req(mfa_sensitivity_results())
-      mfa_sensitivity_results()
-    }, striped = TRUE, hover = TRUE, bordered = TRUE, na = "—")
+      req(mfa_sensitivity_results()); mfa_sensitivity_results()
+    }, striped = TRUE, hover = TRUE, bordered = TRUE, na = "--")
+    
+    sensitivity_heatmap <- function(kind) {
+      d <- mfa_sensitivity_detail(); req(d, d$n >= 2)
+      m <- d[[kind]]
+      df <- as.data.frame(as.table(m), stringsAsFactors = FALSE)
+      names(df) <- c("Row", "Column", "Value")
+      df$Row <- factor(df$Row, levels = rev(rownames(m)))
+      df$Column <- factor(df$Column, levels = colnames(m))
+      p <- ggplot2::ggplot(df, ggplot2::aes(Column, Row, fill = Value)) +
+        ggplot2::geom_tile() + ggplot2::coord_fixed() + ggplot2::theme_minimal() +
+        ggplot2::theme(panel.grid = ggplot2::element_blank(), axis.text.x = ggplot2::element_text(angle = 90, hjust = 1, size = 7), axis.text.y = ggplot2::element_text(size = 7))
+      if (kind == "ari") {
+        p + ggplot2::scale_fill_gradient2(low = "#B35806", mid = "white", high = "#2166AC", midpoint = 0, limits = c(-1, 1), name = "ARI") +
+          ggplot2::geom_text(ggplot2::aes(label = sprintf("%.2f", Value)), size = 3) + ggplot2::scale_x_discrete(breaks = colnames(m),
+                                    labels = unname(d$ari_labels[colnames(m)])) +
+          ggplot2::scale_y_discrete(breaks = rev(rownames(m)),
+                                    labels = unname(d$ari_labels[rev(rownames(m))])) +
+          ggplot2::labs(x = "Variance threshold (retained dimensions)",
+                        y = "Variance threshold (retained dimensions)") +
+          ggplot2::theme(axis.text.x = ggplot2::element_text(angle = 45, hjust = 1, vjust = 1),
+                         axis.text.y = ggplot2::element_text(),
+                         axis.title.x = ggplot2::element_text(),
+                         axis.title.y = ggplot2::element_text())
+      } else {
+        cuts <- which(head(d$otu, -1) != tail(d$otu, -1)) + 0.5
+        p + ggplot2::scale_fill_gradient(low = "white", high = "#2166AC", limits = c(0, 1), name = "Consistency") +
+          ggplot2::geom_vline(xintercept = cuts, linewidth = 0.25) +
+          ggplot2::geom_hline(yintercept = nrow(m) + 1 - cuts, linewidth = 0.25) +
+          ggplot2::labs(x = NULL, y = NULL, title = NULL, subtitle = NULL, caption = NULL) +
+          ggplot2::theme(plot.title = ggplot2::element_blank(),
+                         plot.subtitle = ggplot2::element_blank(),
+                         plot.caption = ggplot2::element_blank())
+      }
+    }
+    output$sensitivity_within_plot <- renderPlot({
+      d <- mfa_sensitivity_detail(); req(d, d$n >= 2)
+      mfa_within_consistency_plot(d$within, dimensionalities = rownames(d$ari))
+    })
+    output$sensitivity_within_csv <- downloadHandler(
+      filename = function() "mfa_within_otu_consistency.csv",
+      content = function(file) {
+        d <- mfa_sensitivity_detail(); req(d, d$n >= 2)
+        write.csv(d$within, file, row.names = FALSE)
+      })
+    output$sensitivity_ari_plot <- renderPlot({
+      print(sensitivity_heatmap("ari"))
+    }, execOnResize = TRUE)
+    output$sensitivity_consistency_plot <- renderPlot(sensitivity_heatmap("consistency"))
+    for (kind in c("ari", "consistency")) local({
+      k <- kind
+      output[[paste0("sensitivity_", k, "_csv")]] <- downloadHandler(
+        filename = function() paste0("mfa_", k, ".csv"),
+        content = function(file) write.csv(mfa_sensitivity_detail()[[k]], file))
+      output[[paste0("sensitivity_", k, "_pdf")]] <- downloadHandler(
+        filename = function() paste0("mfa_", k, ".pdf"),
+        content = function(file) {
+          size <- if (k == "ari") 6 else max(8, nrow(mfa_sensitivity_detail()[[k]]) * 0.12 + 3)
+          ggplot2::ggsave(file, sensitivity_heatmap(k), device = "pdf", width = size, height = size, limitsize = FALSE)
+        })
+    })
     
     ## ---- Unsupervised clustering (full) ----
     observeEvent(input$run_mfa_unsupervised, {
@@ -1976,7 +2096,41 @@ mod_mfa_delim_server <- function(id, mfa_results_r, mfa_data_for_analysis_r, gro
       mfa_bedda_boruta_results_r = mfa_bedda_boruta_results,
       mfa_bedda_sup_results_r    = mfa_bedda_sup_results,
       mfa_bedda_sup_models_r     = mfa_bedda_sup_models,
+      mfa_sensitivity_detail_r   = mfa_sensitivity_detail,
       mfa_hypothesis_data_r      = mfa_hypothesis_data
     ))
   })
+}
+
+# Shared subtitle for consistency plots in both modules.
+mfa_sensitivity_subtitle <- function(dimensions) {
+  dims <- as.integer(dimensions)
+  sprintf("Across %d unique MFA dimensionalities (%d-%d dimensions)",
+          length(dims), min(dims), max(dims))
+}
+
+# Shared bar plot used by the analysis and visualization modules.
+mfa_within_consistency_plot <- function(df, sort_by = "descending", show_n = TRUE,
+                                        show_values = TRUE, bar_color = "#2166AC",
+                                        text_size = 3.5, dimensionalities = NULL) {
+  df <- df[order(df$OTU), , drop = FALSE]
+  if (sort_by == "descending") df <- df[order(-df$Consistency, na.last = TRUE), , drop = FALSE]
+  if (sort_by == "ascending") df <- df[order(df$Consistency, na.last = TRUE), , drop = FALSE]
+  df$Label <- if (show_n) paste0(df$OTU, " (n = ", df$N, ")") else df$OTU
+  df$Label <- factor(df$Label, levels = rev(df$Label))
+  df$ValueLabel <- ifelse(is.na(df$Consistency), "NA", sprintf("%.2f", df$Consistency))
+  df$LabelX <- ifelse(is.na(df$Consistency), 0, df$Consistency)
+  p <- ggplot2::ggplot(df, ggplot2::aes(y = Label)) +
+    ggplot2::geom_col(ggplot2::aes(x = Consistency), fill = bar_color, width = 0.7, na.rm = TRUE) +
+    ggplot2::scale_x_continuous(limits = c(0, 1), breaks = seq(0, 1, 0.25),
+                               expand = ggplot2::expansion(mult = c(0, 0.12))) +
+    ggplot2::labs(x = "Mean co-assignment frequency across dimensionalities", y = NULL,
+                  title = NULL, subtitle = NULL, caption = NULL) +
+    ggplot2::theme_minimal() +
+    ggplot2::theme(plot.title = ggplot2::element_blank(),
+                   plot.subtitle = ggplot2::element_blank(),
+                   plot.caption = ggplot2::element_blank())
+  if (show_values) p <- p + ggplot2::geom_text(ggplot2::aes(x = LabelX, label = ValueLabel),
+                                               hjust = -0.15, size = text_size)
+  p
 }
