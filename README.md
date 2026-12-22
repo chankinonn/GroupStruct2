@@ -1,5 +1,13 @@
 # GroupStruct2
 
+## What's new in v1.4 (22 Dec 2026)
+
+Version 1.4 extends the MFA dimensionality sensitivity analysis with two complementary measures of clustering consistency.
+
+Adjusted Rand Index (ARI): Quantifies concordance between clustering solutions obtained across different MFA dimensionalities, accounting for agreement expected by chance.
+
+Cluster membership consistency: Quantifies the frequency with which pairs of specimens cluster together across dimensionalities, irrespective of cluster number or identity. Results are visualized at both the species and individual specimen levels.
+
 ## Minor Update
 
 30 July 2026 - Standardized the output tables for inferential statistics in the Mixed Data module.
